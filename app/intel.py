@@ -31,12 +31,41 @@ def db():
         id TEXT PRIMARY KEY, cat TEXT, title TEXT, url TEXT, source TEXT,
         summary TEXT, score REAL DEFAULT 0, seen_at TEXT, day TEXT)""")
     c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+    cols=[r[1] for r in c.execute("PRAGMA table_info(items)")]
+    if "title_zh" not in cols: c.execute("ALTER TABLE items ADD COLUMN title_zh TEXT DEFAULT ''")
     return c
 
 def norm_url(u):
     p = urllib.parse.urlsplit(u.strip())
     q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query) if not k.startswith("utm_")]
     return urllib.parse.urlunsplit((p.scheme, p.netloc.lower(), p.path.rstrip("/"), urllib.parse.urlencode(q), ""))
+
+def is_zh(t):
+    zh=sum(1 for ch in t if '\u4e00'<=ch<='\u9fff')
+    return zh>=max(2,len(t)*0.2)
+
+def translate(text):
+    """Google 免费非官方接口 (沉浸式翻译同款思路), 失败返回 ''"""
+    if not text or is_zh(text): return ""
+    try:
+        q=urllib.parse.urlencode({"client":"gtx","sl":"auto","tl":"zh-CN","dt":"t","q":text[:500]})
+        d=json.loads(fetch("https://translate.googleapis.com/translate_a/single?"+q,timeout=10))
+        out="".join(seg[0] for seg in d[0] if seg and seg[0])
+        return out.strip() if out.strip() and out.strip()!=text.strip() else ""
+    except Exception as e:
+        log("translate",e); return ""
+
+def backfill_translate(limit=100):
+    c=db(); n=0
+    rows=c.execute("SELECT id,title FROM items WHERE title_zh IS NULL OR title_zh='' ORDER BY seen_at DESC LIMIT ?",(limit,)).fetchall()
+    for i,t in rows:
+        zh=translate(t)
+        if zh:
+            c.execute("UPDATE items SET title_zh=? WHERE id=?",(zh,i)); n+=1
+        time.sleep(0.2)
+    c.commit(); c.close()
+    if n: log("translated",n)
+    return n
 
 def classify(title, default):
     t = title.lower()
@@ -48,9 +77,9 @@ def add(c, cat, title, url, source, summary="", score=0):
     title, url = title.strip(), norm_url(url)
     if not title or not url.startswith("http"): return 0
     i = hashlib.sha1(url.encode()).hexdigest()[:16]
-    cur = c.execute("INSERT OR IGNORE INTO items VALUES (?,?,?,?,?,?,?,?,?)",
+    cur = c.execute("INSERT OR IGNORE INTO items(id,cat,title,url,source,summary,score,seen_at,day,title_zh) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (i, classify(title, cat), title[:300], url, source, re.sub(r"<[^>]+>", "", summary)[:500],
-         score, now().isoformat(), now().strftime("%Y-%m-%d")))
+         score, now().isoformat(), now().strftime("%Y-%m-%d"), translate(title[:300])))
     return cur.rowcount
 
 def src_hn(c):
@@ -111,6 +140,8 @@ def collect():
     c.execute("INSERT OR REPLACE INTO meta VALUES ('last_collect',?)", (now().isoformat(),))
     c.execute("DELETE FROM items WHERE day < date('now','-14 day')")
     c.commit(); c.close()
+    try: backfill_translate(50)
+    except Exception as e: log("backfill",e)
     log("collect done, new items:", total)
     if total: push_telegram()
     return total
@@ -141,7 +172,7 @@ def push_telegram():
     for cat in CATS.values(): pass
     for v in r["categories"].values():
         lines.append("\n" + v["label"])
-        lines += [f"• {i['title']}\n{i['url']}" for i in v["items"][:5]]
+        lines += [f"• {i.get('title_zh') or i['title']}\n{i['url']}" for i in v["items"][:5]]
     try:
         data = urllib.parse.urlencode({"chat_id": chat, "text": "\n".join(lines)[:4000]}).encode()
         urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/sendMessage", data, timeout=15)
@@ -151,16 +182,20 @@ def page():
     r = report()
     sec = ""
     for v in r["categories"].values():
-        lis = "".join(f'<li><a href="{html.escape(i["url"])}" target="_blank" rel="noopener">'
-                      f'{html.escape(i["title"])}</a> <small>{html.escape(i["source"])}</small>'
-                      + (f'<p>{html.escape(i["summary"][:160])}</p>' if i["summary"] else "") + "</li>"
-                      for i in v["items"]) or "<li>暂无</li>"
+        def li(i):
+            zh=i.get("title_zh") or ""
+            main=zh or i["title"]
+            orig=f'<div class=orig>{html.escape(i["title"])}</div>' if zh else ""
+            summ=f'<p>{html.escape(i["summary"][:160])}</p>' if i["summary"] else ""
+            return (f'<li><a href="{html.escape(i["url"])}" target="_blank" rel="noopener">'
+                    f'{html.escape(main)}</a> <small>{html.escape(i["source"])}</small>{orig}{summ}</li>')
+        lis = "".join(li(i) for i in v["items"]) or "<li>暂无</li>"
         sec += f"<h2>{v['label']}</h2><ul>{lis}</ul>"
     return (f"<!doctype html><html lang=zh><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<title>情报早报 {r['date']}</title><style>body{{font-family:system-ui;max-width:820px;"
             f"margin:auto;padding:20px;line-height:1.6;background:#0f1115;color:#e6e6e6}}a{{color:#7cc4ff}}"
-            f"small{{color:#888}}p{{color:#aaa;margin:2px 0 10px}}</style>"
+            f"small{{color:#888}}p{{color:#aaa;margin:2px 0 10px}}.orig{{color:#777;font-size:.85em;margin:1px 0 6px}}</style>"
             f"<h1>📰 情报早报 {r['date']}</h1>{sec}<footer><small>API: /intel/api/today.json</small></footer>")
 
 def scheduler():
@@ -175,4 +210,5 @@ def scheduler():
         time.sleep(600)
 
 def start_scheduler():
+    threading.Thread(target=lambda: backfill_translate(100), daemon=True, name="intel-translate").start()
     threading.Thread(target=scheduler, daemon=True, name="intel-scheduler").start()
