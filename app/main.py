@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""PID1: supervise Sub-Store (node bundle, internal port) + reverse-proxy /intel to intel station.
-Public port = SERVER_PORT (Altare) or PORT or 3001. Everything except /intel* -> Sub-Store."""
+"""PID1: supervise Sub-Store (node bundle, internal port) + /intel 情报站 + /checkin 签到.
+Public port = SERVER_PORT (Altare) or PORT or 3001. Everything else -> Sub-Store."""
 import http.client, json, os, signal, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import intel
+import intel, checkin
 
 PUBLIC_PORT = int(os.environ.get("SERVER_PORT") or os.environ.get("PORT") or 3001)
 SUB_PORT = int(os.environ.get("SUB_STORE_INTERNAL_PORT", "13001"))
@@ -20,13 +20,16 @@ def prepare_data():
     try:
         os.makedirs(os.path.join(DATA_DIR, "sub-store"), exist_ok=True)
         os.makedirs(os.path.join(DATA_DIR, "intel"), exist_ok=True)
+        os.makedirs(os.path.join(DATA_DIR, "checkin"), exist_ok=True)
         with open(os.path.join(DATA_DIR, ".w"), "w") as f: f.write("1")
     except OSError as e:
         log("DATA_DIR not writable, fallback /tmp/data:", e)
         DATA_DIR = "/tmp/data"; os.environ["DATA_DIR"] = DATA_DIR
         intel.DATA_DIR = DATA_DIR; intel.DB = os.path.join(DATA_DIR, "intel", "intel.db")
+        checkin.DATA_DIR = DATA_DIR
         os.makedirs(os.path.join(DATA_DIR, "sub-store"), exist_ok=True)
         os.makedirs(os.path.join(DATA_DIR, "intel"), exist_ok=True)
+        os.makedirs(os.path.join(DATA_DIR, "checkin"), exist_ok=True)
     # Sub-Store default data dir /opt/app/data -> persistent data folder
     link = "/opt/app/data"
     try:
@@ -85,6 +88,27 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=intel.collect, daemon=True).start()
             return self._send(202, {"ok": True, "msg": "collecting"}, headers=h)
         return self._send(404, {"error": "not found"}, headers=h)
+    def _checkin(self):
+        u = urlsplit(self.path); q = parse_qs(u.query); h = self.NO_STORE
+        if u.path == "/checkin/health":
+            return self._send(200, {"ok": True, "service": "checkin",
+                                    "configured": len(checkin.tasks())}, headers=h)
+        page_tok = os.environ.get("CHECKIN_PAGE_TOKEN")
+        if page_tok and self.headers.get("X-Token") != page_tok \
+                and q.get("token", [None])[0] != page_tok:
+            return self._send(403, {"error": "bad token"}, headers=h)
+        if u.path in ("/checkin", "/checkin/"):
+            return self._send(200, checkin.page(), "text/html; charset=utf-8", h)
+        if u.path == "/checkin/api/status.json":
+            return self._send(200, checkin.status(), headers=h)
+        if u.path == "/checkin/api/run" and self.command == "POST":
+            tok = os.environ.get("CHECKIN_TOKEN")
+            if not tok: return self._send(403, {"error": "manual run disabled: set CHECKIN_TOKEN"}, headers=h)
+            if self.headers.get("X-Token") != tok: return self._send(403, {"error": "bad token"}, headers=h)
+            threading.Thread(target=checkin.run_all,
+                             kwargs={"only": q.get("name", [None])[0]}, daemon=True).start()
+            return self._send(202, {"ok": True, "msg": "checkin running"}, headers=h)
+        return self._send(404, {"error": "not found"}, headers=h)
     def _proxy(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
@@ -96,16 +120,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn.request(self.command, self.path, body=body, headers=headers)
             r = conn.getresponse(); data = r.read()
-            # Sub-Store PWA SW (Workbox NavigationRoute) hijacks /intel navigations
-            # to its SPA index -> "地址未找到". Prepend a fetch guard (registered
-            # first, stopImmediatePropagation) so /intel* goes straight to network,
+            # Sub-Store PWA SW (Workbox NavigationRoute) hijacks /intel,/checkin
+            # navigations to its SPA index -> "地址未找到". Prepend a fetch guard
+            # (registered first, stopImmediatePropagation) so they go to network,
             # and force the patched SW to activate/claim immediately on update.
             is_sw = urlsplit(self.path).path in ("/sw.js", "/service-worker.js") and r.status == 200
             if is_sw:
                 guard = (b"self.addEventListener('install',function(e){self.skipWaiting()});"
                          b"self.addEventListener('activate',function(e){e.waitUntil(self.clients.claim())});"
                          b"self.addEventListener('fetch',function(e){try{var u=new URL(e.request.url);"
-                         b"if(u.origin===self.location.origin&&(u.pathname==='/intel'||u.pathname.indexOf('/intel/')===0))"
+                         rb"if(u.origin===self.location.origin&&(/^\/(intel|checkin)(\/|$)/.test(u.pathname)))"
                          b"{e.stopImmediatePropagation();}}catch(_){}});\n")
                 if not data.startswith(guard): data = guard + data
             self.send_response(r.status)
@@ -123,20 +147,23 @@ class Handler(BaseHTTPRequestHandler):
         finally: conn.close()
     def _route(self):
         p = urlsplit(self.path).path
-        (self._intel if p == "/intel" or p.startswith("/intel/") else self._proxy)()
+        if p == "/intel" or p.startswith("/intel/"): self._intel()
+        elif p == "/checkin" or p.startswith("/checkin/"): self._checkin()
+        else: self._proxy()
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _route
 
 def main():
     prepare_data()
     threading.Thread(target=supervise, daemon=True, name="substore").start()
     intel.start_scheduler()
+    checkin.start_scheduler()
     srv = ThreadingHTTPServer(("0.0.0.0", PUBLIC_PORT), Handler)
     def shutdown(*_):
         stop.set()
         if supervise.proc: supervise.proc.terminate()
         threading.Thread(target=srv.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, shutdown); signal.signal(signal.SIGINT, shutdown)
-    log(f"listening :{PUBLIC_PORT}  /intel -> intel, /* -> sub-store :{SUB_PORT}, data={DATA_DIR}")
+    log(f"listening :{PUBLIC_PORT}  /intel -> intel, /checkin -> checkin, /* -> sub-store :{SUB_PORT}, data={DATA_DIR}")
     srv.serve_forever()
 
 if __name__ == "__main__":
