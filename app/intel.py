@@ -31,9 +31,9 @@ def db():
         id TEXT PRIMARY KEY, cat TEXT, title TEXT, url TEXT, source TEXT,
         summary TEXT, score REAL DEFAULT 0, seen_at TEXT, day TEXT)""")
     c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
-    cols=[r[1] for r in c.execute("PRAGMA table_info(items)")]
-    if "title_zh" not in cols: c.execute("ALTER TABLE items ADD COLUMN title_zh TEXT DEFAULT ''")
-    if "summary_zh" not in cols: c.execute("ALTER TABLE items ADD COLUMN summary_zh TEXT DEFAULT ''")
+    for col in ("title_zh","summary_zh"):
+        try: c.execute(f"ALTER TABLE items ADD COLUMN {col} TEXT DEFAULT ''")
+        except sqlite3.OperationalError: pass
     return c
 
 def norm_url(u):
@@ -189,22 +189,24 @@ def page():
     sec = ""
     for v in r["categories"].values():
         def li(i):
+            # 沉浸式双语对照: 一行英文原文, 一行中文翻译, 同字号交替
             zh=i.get("title_zh") or ""
-            main=zh or i["title"]
-            orig=f'<div class=orig>{html.escape(i["title"])}</div>' if zh else ""
+            title=(f'<div class=en><a href="{html.escape(i["url"])}" target="_blank" rel="noopener">'
+                   f'{html.escape(i["title"])}</a> <small>{html.escape(i["source"])}</small></div>')
+            if zh: title+=f'<div class=zh>{html.escape(zh)}</div>'
             szh=i.get("summary_zh") or ""
             summ=""
-            if szh: summ=f'<p>{html.escape(szh[:200])}</p>'
-            if i["summary"]: summ+=f'<div class=orig>{html.escape(i["summary"][:160])}</div>' if szh else f'<p>{html.escape(i["summary"][:160])}</p>' 
-            return (f'<li><a href="{html.escape(i["url"])}" target="_blank" rel="noopener">'
-                    f'{html.escape(main)}</a> <small>{html.escape(i["source"])}</small>{orig}{summ}</li>')
+            if i["summary"]: summ+=f'<div class="en desc">{html.escape(i["summary"][:200])}</div>'
+            if szh: summ+=f'<div class="zh desc">{html.escape(szh[:200])}</div>'
+            return f'<li>{title}{summ}</li>'
         lis = "".join(li(i) for i in v["items"]) or "<li>暂无</li>"
         sec += f"<h2>{v['label']}</h2><ul>{lis}</ul>"
     return (f"<!doctype html><html lang=zh><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<title>情报早报 {r['date']}</title><style>body{{font-family:system-ui;max-width:820px;"
             f"margin:auto;padding:20px;line-height:1.6;background:#0f1115;color:#e6e6e6}}a{{color:#7cc4ff}}"
-            f"small{{color:#888}}p{{color:#aaa;margin:2px 0 10px}}.orig{{color:#777;font-size:.85em;margin:1px 0 6px}}</style>"
+            f"small{{color:#888}}li{{margin:0 0 14px}}.en{{color:#e6e6e6}}.zh{{color:#9fd0a5}}"
+            f".desc{{color:#b8b8b8}}.zh.desc{{color:#8fb996}}</style>"
             f"<h1>📰 情报早报 {r['date']}</h1>{sec}<footer><small>API: /intel/api/today.json</small></footer>")
 
 def scheduler():
