@@ -62,26 +62,29 @@ supervise.proc = None
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, fmt, *args): log(self.address_string(), fmt % args)
-    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+    def _send(self, code, body, ctype="application/json; charset=utf-8", headers=None):
         if isinstance(body, (dict, list)): body = json.dumps(body, ensure_ascii=False).encode()
         elif isinstance(body, str): body = body.encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        for k, v in (headers or {}).items(): self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers(); self.wfile.write(body)
+        self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+    NO_STORE = {"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"}
     def _intel(self):
-        u = urlsplit(self.path); q = parse_qs(u.query)
-        if u.path in ("/intel", "/intel/"): return self._send(200, intel.page(), "text/html; charset=utf-8")
-        if u.path == "/intel/health": return self._send(200, {"ok": True, "service": "intel"})
-        if u.path == "/intel/api/today.json": return self._send(200, intel.report())
+        u = urlsplit(self.path); q = parse_qs(u.query); h = self.NO_STORE
+        if u.path in ("/intel", "/intel/"): return self._send(200, intel.page(), "text/html; charset=utf-8", h)
+        if u.path == "/intel/health": return self._send(200, {"ok": True, "service": "intel"}, headers=h)
+        if u.path == "/intel/api/today.json": return self._send(200, intel.report(), headers=h)
         if u.path == "/intel/api/items":
-            return self._send(200, intel.items(q.get("day", [None])[0], q.get("cat", [None])[0]))
+            return self._send(200, intel.items(q.get("day", [None])[0], q.get("cat", [None])[0]), headers=h)
         if u.path == "/intel/api/refresh" and self.command == "POST":
             tok = os.environ.get("INTEL_REFRESH_TOKEN")
-            if tok and self.headers.get("X-Token") != tok: return self._send(403, {"error": "bad token"})
+            if tok and self.headers.get("X-Token") != tok: return self._send(403, {"error": "bad token"}, headers=h)
             threading.Thread(target=intel.collect, daemon=True).start()
-            return self._send(202, {"ok": True, "msg": "collecting"})
-        return self._send(404, {"error": "not found"})
+            return self._send(202, {"ok": True, "msg": "collecting"}, headers=h)
+        return self._send(404, {"error": "not found"}, headers=h)
     def _proxy(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
@@ -93,10 +96,25 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn.request(self.command, self.path, body=body, headers=headers)
             r = conn.getresponse(); data = r.read()
+            # Sub-Store PWA SW (Workbox NavigationRoute) hijacks /intel navigations
+            # to its SPA index -> "地址未找到". Prepend a fetch guard (registered
+            # first, stopImmediatePropagation) so /intel* goes straight to network,
+            # and force the patched SW to activate/claim immediately on update.
+            is_sw = urlsplit(self.path).path in ("/sw.js", "/service-worker.js") and r.status == 200
+            if is_sw:
+                guard = (b"self.addEventListener('install',function(e){self.skipWaiting()});"
+                         b"self.addEventListener('activate',function(e){e.waitUntil(self.clients.claim())});"
+                         b"self.addEventListener('fetch',function(e){try{var u=new URL(e.request.url);"
+                         b"if(u.origin===self.location.origin&&(u.pathname==='/intel'||u.pathname.indexOf('/intel/')===0))"
+                         b"{e.stopImmediatePropagation();}}catch(_){}});\n")
+                if not data.startswith(guard): data = guard + data
             self.send_response(r.status)
             for k, v in r.getheaders():
-                if k.lower() not in ("connection", "transfer-encoding", "content-length"):
+                if k.lower() not in ("connection", "transfer-encoding", "content-length") \
+                        and not (is_sw and k.lower() in ("etag", "last-modified", "cache-control", "expires")):
                     self.send_header(k, v)
+            if is_sw:
+                for k, v in self.NO_STORE.items(): self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if self.command != "HEAD": self.wfile.write(data)
@@ -104,7 +122,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(502, {"error": "sub-store unavailable", "detail": str(e)})
         finally: conn.close()
     def _route(self):
-        (self._intel if urlsplit(self.path).path.startswith("/intel") else self._proxy)()
+        p = urlsplit(self.path).path
+        (self._intel if p == "/intel" or p.startswith("/intel/") else self._proxy)()
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _route
 
 def main():
