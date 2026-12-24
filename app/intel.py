@@ -33,6 +33,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
     cols=[r[1] for r in c.execute("PRAGMA table_info(items)")]
     if "title_zh" not in cols: c.execute("ALTER TABLE items ADD COLUMN title_zh TEXT DEFAULT ''")
+    if "summary_zh" not in cols: c.execute("ALTER TABLE items ADD COLUMN summary_zh TEXT DEFAULT ''")
     return c
 
 def norm_url(u):
@@ -57,12 +58,16 @@ def translate(text):
 
 def backfill_translate(limit=100):
     c=db(); n=0
-    rows=c.execute("SELECT id,title FROM items WHERE title_zh IS NULL OR title_zh='' ORDER BY seen_at DESC LIMIT ?",(limit,)).fetchall()
-    for i,t in rows:
-        zh=translate(t)
-        if zh:
-            c.execute("UPDATE items SET title_zh=? WHERE id=?",(zh,i)); n+=1
-        time.sleep(0.2)
+    rows=c.execute("SELECT id,title,summary,title_zh,summary_zh FROM items WHERE (title_zh IS NULL OR title_zh='') OR (summary IS NOT NULL AND summary!='' AND (summary_zh IS NULL OR summary_zh='')) ORDER BY seen_at DESC LIMIT ?",(limit,)).fetchall()
+    for i,t,summ,tzh,szh in rows:
+        if not tzh:
+            zh=translate(t)
+            if zh: c.execute("UPDATE items SET title_zh=? WHERE id=?",(zh,i)); n+=1
+            time.sleep(0.2)
+        if summ and not szh:
+            zh=translate(summ[:500])
+            if zh: c.execute("UPDATE items SET summary_zh=? WHERE id=?",(zh,i)); n+=1
+            time.sleep(0.2)
     c.commit(); c.close()
     if n: log("translated",n)
     return n
@@ -77,9 +82,10 @@ def add(c, cat, title, url, source, summary="", score=0):
     title, url = title.strip(), norm_url(url)
     if not title or not url.startswith("http"): return 0
     i = hashlib.sha1(url.encode()).hexdigest()[:16]
-    cur = c.execute("INSERT OR IGNORE INTO items(id,cat,title,url,source,summary,score,seen_at,day,title_zh) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (i, classify(title, cat), title[:300], url, source, re.sub(r"<[^>]+>", "", summary)[:500],
-         score, now().isoformat(), now().strftime("%Y-%m-%d"), translate(title[:300])))
+    summ=re.sub(r"<[^>]+>", "", summary).strip()[:500]
+    cur = c.execute("INSERT OR IGNORE INTO items(id,cat,title,url,source,summary,score,seen_at,day,title_zh,summary_zh) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (i, classify(title, cat), title[:300], url, source, summ,
+         score, now().isoformat(), now().strftime("%Y-%m-%d"), translate(title[:300]), translate(summ)))
     return cur.rowcount
 
 def src_hn(c):
@@ -186,7 +192,10 @@ def page():
             zh=i.get("title_zh") or ""
             main=zh or i["title"]
             orig=f'<div class=orig>{html.escape(i["title"])}</div>' if zh else ""
-            summ=f'<p>{html.escape(i["summary"][:160])}</p>' if i["summary"] else ""
+            szh=i.get("summary_zh") or ""
+            summ=""
+            if szh: summ=f'<p>{html.escape(szh[:200])}</p>'
+            if i["summary"]: summ+=f'<div class=orig>{html.escape(i["summary"][:160])}</div>' if szh else f'<p>{html.escape(i["summary"][:160])}</p>' 
             return (f'<li><a href="{html.escape(i["url"])}" target="_blank" rel="noopener">'
                     f'{html.escape(main)}</a> <small>{html.escape(i["source"])}</small>{orig}{summ}</li>')
         lis = "".join(li(i) for i in v["items"]) or "<li>暂无</li>"
