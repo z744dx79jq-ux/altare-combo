@@ -11,6 +11,8 @@ Config via env vars ONLY (never hardcode accounts/cookies in code or git):
     headers dict; body str, or dict/list (JSON-encoded); success_status
     (list, default any 2xx); success_contains / fail_contains /
     already_contains (body substring checks); hour/minute override global time.
+    csrf_url: optional GET (same cookie) returning JSON; csrf_json_key
+    (default "csrf") value sent as X-CSRF-Token on the main request.
   Single-task shortcut (if CHECKIN_TASKS unset):
     CHECKIN_NAME, CHECKIN_URL, CHECKIN_METHOD, CHECKIN_COOKIE,
     CHECKIN_HEADERS (JSON dict), CHECKIN_BODY
@@ -95,6 +97,16 @@ def _attempt(t):
             headers.setdefault("Content-Type", "application/json")
         else:
             data = str(body).encode()
+    if t.get("csrf_url"):
+        creq = urllib.request.Request(str(t["csrf_url"]), headers=dict(headers), method="GET")
+        try:
+            with urllib.request.urlopen(creq, timeout=_env_int("CHECKIN_TIMEOUT", 30)) as r:
+                cdata = json.loads(r.read(65536).decode("utf-8", "replace"))
+            token = cdata.get(str(t.get("csrf_json_key", "csrf")))
+            if not token: return False, None, "csrf token missing in session response"
+            headers["X-CSRF-Token"] = str(token)
+        except Exception as e:
+            return False, None, f"csrf fetch {type(e).__name__}: {e}"[:200]
     method = str(t.get("method", "POST")).upper()
     req = urllib.request.Request(t["url"], data=data, headers=headers, method=method)
     code, text = None, ""
