@@ -1,5 +1,5 @@
 # Sub-Store (official image: node + /opt/app/sub-store.bundle.js + /opt/app/frontend)
-# + Python 签到, single container for Altare Always Free single app slot.
+# single container, Sub-Store only for Altare Always Free single app slot.
 FROM xream/sub-store:latest
 
 USER root
@@ -17,5 +17,5 @@ ENV TZ=Asia/Shanghai \
 EXPOSE 3001
 VOLUME ["/data"]
 HEALTHCHECK --interval=60s --timeout=5s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:${SERVER_PORT:-3001}/checkin/health || exit 1
+  CMD wget -qO- http://127.0.0.1:${SERVER_PORT:-3001}/ || exit 1
 ENTRYPOINT ["python3", "/app/main.py"]
